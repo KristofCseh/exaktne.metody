@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="sk">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}Exaktné metódy diskrétnej optimalizácie{% endblock %}</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+    <header class="topbar">
+        <div class="container topbar-inner">
+            <a href="{{ url_for('main.index') }}" class="site-title">Exaktné metódy diskrétnej optimalizácie</a>
+            <nav>
+                <a href="{{ url_for('main.index') }}" class="{% if request.endpoint == 'main.index' %}active{% endif %}">Úvod</a>
+                <a href="{{ url_for('bnb.index') }}" class="{% if request.endpoint and request.endpoint.startswith('bnb.') %}active{% endif %}">Branch &amp; Bound</a>
+                <a href="{{ url_for('cutting_plane.index') }}" class="{% if request.endpoint and request.endpoint.startswith('cutting_plane.') %}active{% endif %}">Rezanie rovín</a>
+                <a href="{{ url_for('sudoku.index') }}" class="{% if request.endpoint and request.endpoint.startswith('sudoku.') %}active{% endif %}">Sudoku</a>
+                <a href="{{ url_for('knapsack.index') }}" class="{% if request.endpoint and request.endpoint.startswith('knapsack.') %}active{% endif %}">Batoh (Knapsack)</a>
+                <a href="{{ url_for('isomorphism.index') }}" class="{% if request.endpoint and request.endpoint.startswith('isomorphism.') %}active{% endif %}">Grafový izomorfizmus</a>
+            </nav>
+        </div>
+    </header>
+
+    <main class="container">
+        {% block content %}{% endblock %}
+    </main>
+
+    <footer>
+        <div class="container">
+            Kristóf Cseh - FMFI UK Bratislava (2027)
+        </div>
+    </footer>
+</body>
+</html>

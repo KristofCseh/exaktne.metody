@@ -1,0 +1,602 @@
+{% extends "base.html" %}
+{% block title %}Sudoku — Exaktné metódy diskrétnej optimalizácie{% endblock %}
+
+{% block content %}
+<h1>Sudoku (0-1 celočíselné programovanie)</h1>
+<p class="subtitle">
+    Model so 729 binárnymi premennými <em>x<sub>ijk</sub> &isin; {0, 1}</em> a 324 obmedzeniami vo forme rovností. Vizualizácia
+	s možnosťou voľby metódy a účelovej funkcie, vykreslenie stromu vetvenia a výpis času výpočtu samotného algoritmu.
+</p>
+
+<div id="errorBox" class="error-msg"></div>
+<div id="infoBox" class="info-msg" style="display:none;"></div>
+
+<div class="sudoku-grid-layout">
+    <!-- ĽAVÝ PANEL: Nastavenia a mriežka -->
+    <div class="panel">
+        <label for="presetSelect">Predvolené zadanie</label>
+        <div style="display: flex; gap: 6px;">
+            <select id="presetSelect">
+                <option value="easy">Ľahké (38 zadaných)</option>
+                <option value="medium" selected>Stredné (30 zadaných)</option>
+                <option value="hard">Ťažké (24 zadaných)</option>
+                <option value="empty">Prázdna mriežka</option>
+            </select>
+            <button type="button" id="btnReset" title="Obnoviť pôvodné zadanie">Reset</button>
+        </div>
+
+        <label for="methodSelect">Metóda riešenia</label>
+        <select id="methodSelect">
+            <option value="branch_and_bound" selected>Metóda vetiev a hraníc (Branch &amp; Bound)</option>
+            <option value="cutting_plane">Metóda rezania rovín (Cutting Plane — zatiaľ neimplementované)</option>
+        </select>
+
+        <label for="objectiveSelect">Účelová funkcia (experimentovanie)</label>
+        <select id="objectiveSelect">
+            <option value="zero" selected>min 0 (úloha prípustnosti)</option>
+            <option value="min_digit">min &Sigma; k &middot; x_ijk (preferencia menších číslic)</option>
+            <option value="max_digit">max &Sigma; k &middot; x_ijk (preferencia väčších číslic)</option>
+            <option value="positional">min &Sigma; (i&middot;j&middot;k) &middot; x_ijk (pozičné váhy)</option>
+            <option value="random">min &Sigma; c_ijk &middot; x_ijk (náhodné váhy)</option>
+            <option value="custom">min &Sigma; (w_i&middot;i + w_j&middot;j + w_k&middot;k) &middot; x_ijk (vlastné váhy)</option>
+        </select>
+        <div class="hint">Zmena účelovej funkcie mení LP relaxáciu a poradie vetvenia.</div>
+
+        <div id="seedBox" style="display: none;">
+            <label for="seedInput">Seed pre náhodné váhy</label>
+            <input type="number" id="seedInput" value="42" min="1" max="99999">
+        </div>
+
+        <div id="customWeightsBox" style="display: none;">
+            <label>Vlastné váhy (w<sub>i</sub>, w<sub>j</sub>, w<sub>k</sub>)</label>
+            <div style="display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px;">
+                <input type="number" id="wRow" value="1" step="0.5" title="Váha riadka i">
+                <input type="number" id="wCol" value="1" step="0.5" title="Váha stĺpca j">
+                <input type="number" id="wDigit" value="2" step="0.5" title="Váha číslice k">
+            </div>
+        </div>
+
+        <label for="nodeLimitInput">Limit spracovaných uzlov</label>
+        <input type="number" id="nodeLimitInput" value="2500" min="1" max="10000">
+
+        <div style="margin-top: 14px; display: flex; flex-direction: column; gap: 7px;">
+            <button type="button" class="primary" id="btnSolve">Vyriešiť Sudoku</button>
+        </div>
+    </div>
+
+    <!-- PRAVÝ PANEL: Vizualizácia mriežky + stromu + štatistiky -->
+    <div class="panel">
+        <div class="stats mono">
+            <span id="statTime">Čas výpočtu: —</span>
+            <span id="statNodes">Preskúmané uzly: —</span>
+            <span id="statPruned">Orezané: —</span>
+            <span id="statObj">Účelová f.: —</span>
+        </div>
+        <div id="detailsBox" class="step-note mono">Zvoľte zadanie a kliknite na „Vyriešiť Sudoku“.</div>
+
+        <div class="sudoku-viz-split">
+            <!-- Mriežka 9x9 -->
+            <div class="canvas-wrap">
+                <div class="canvas-title mono">Mriežka Sudoku (9 &times; 9)</div>
+                <div class="sudoku-board-wrapper">
+                    <table id="sudokuTable" class="sudoku-board">
+                        <tbody>
+                            {% for r in range(9) %}
+                            <tr>
+                                {% for c in range(9) %}
+                                <td class="{% if c in [2, 5] %}blk-right{% endif %} {% if r in [2, 5] %}blk-bottom{% endif %}">
+                                    <input
+                                        type="text"
+                                        maxlength="1"
+                                        id="cell-{{ r }}-{{ c }}"
+                                        data-r="{{ r }}"
+                                        data-c="{{ c }}"
+                                        autocomplete="off"
+                                    >
+                                </td>
+                                {% endfor %}
+                            </tr>
+                            {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+                <div class="legend mono">
+                    <span><i class="swatch swatch-given"></i> Zadané</span>
+                    <span><i class="swatch swatch-solved"></i> Dopočítané</span>
+                    <span><i class="swatch swatch-branch"></i> Aktuálne vetvenie</span>
+                </div>
+            </div>
+
+            <!-- Strom podproblémov -->
+            <div class="canvas-wrap">
+                <div class="canvas-title mono">Strom vetiev a hraníc (kliknite na uzol)</div>
+                <canvas id="sudokuTreeCanvas" width="540" height="390"></canvas>
+            </div>
+        </div>
+
+        <div class="toolbar">
+            <button type="button" id="btnFirst">|&#9664;</button>
+            <button type="button" id="btnPrev">&#9664;</button>
+            <button type="button" class="primary" id="btnPlay">&#9654; Prehrať</button>
+            <button type="button" id="btnNext">&#9654;</button>
+            <button type="button" id="btnLast">&#9654;|</button>
+
+            <input type="range" id="stepSlider" min="0" max="1" value="0" style="flex:1; min-width: 120px;">
+            <span id="stepCounter" class="mono" style="font-size:0.85rem;">Krok: 0 / 0</span>
+
+            <select id="speedSelect" style="width:auto; padding:5px 8px;">
+                <option value="1100">0.5&times;</option>
+                <option value="600" selected>1.0&times;</option>
+                <option value="250">2.0&times;</option>
+            </select>
+        </div>
+    </div>
+</div>
+
+<style>
+    .sudoku-grid-layout {
+        display: grid;
+        grid-template-columns: 290px 1fr;
+        gap: 20px;
+        align-items: start;
+    }
+    @media (max-width: 960px) {
+        .sudoku-grid-layout {
+            grid-template-columns: 1fr;
+        }
+    }
+    .sudoku-viz-split {
+        display: grid;
+        grid-template-columns: auto 1fr;
+        gap: 14px;
+        margin: 14px 0;
+        align-items: start;
+    }
+    @media (max-width: 860px) {
+        .sudoku-viz-split {
+            grid-template-columns: 1fr;
+        }
+    }
+    .sudoku-board-wrapper {
+        display: flex;
+        justify-content: center;
+        padding: 4px 0;
+    }
+    .sudoku-board {
+        border-collapse: collapse;
+        border: 2.5px solid #1b365d;
+        background: #ffffff;
+    }
+    .sudoku-board td {
+        width: 38px;
+        height: 38px;
+        border: 1px solid #cbd5e1;
+        padding: 0;
+    }
+    .sudoku-board td.blk-right {
+        border-right: 2.5px solid #1b365d;
+    }
+    .sudoku-board td.blk-bottom {
+        border-bottom: 2.5px solid #1b365d;
+    }
+    .sudoku-board input {
+        width: 100%;
+        height: 100%;
+        border: none;
+        border-radius: 0;
+        padding: 0;
+        text-align: center;
+        font-size: 1.1rem;
+        font-weight: 600;
+        color: #111827;
+        background: transparent;
+    }
+    .sudoku-board input.given-cell {
+        background: #eef2f7;
+        color: #111827;
+        font-weight: 700;
+    }
+    .sudoku-board input.solved-cell {
+        background: #f0f7ff;
+        color: #1b365d;
+    }
+    .sudoku-board input.branch-highlight {
+        background: #fef08a !important;
+        color: #111827;
+    }
+    .legend {
+        display: flex;
+        gap: 12px;
+        justify-content: center;
+        font-size: 0.78rem;
+        color: #4b5563;
+        margin-top: 6px;
+    }
+    .swatch {
+        display: inline-block;
+        width: 11px;
+        height: 11px;
+        border: 1px solid #9ca3af;
+        vertical-align: middle;
+        margin-right: 3px;
+    }
+    .swatch-given { background: #eef2f7; }
+    .swatch-solved { background: #f0f7ff; }
+    .swatch-branch { background: #fef08a; }
+    .info-msg {
+        background: #fffbeb;
+        border: 1px solid #d97706;
+        color: #92400e;
+        padding: 9px 12px;
+        margin-bottom: 14px;
+        font-size: 0.92rem;
+    }
+</style>
+
+<script>
+const PRESETS = {{ presets | tojson }};
+PRESETS.empty = Array.from({ length: 9 }, () => Array(9).fill(0));
+
+let initialGrid = [];
+let runData = null;
+let currentStep = 0;
+let timerId = null;
+let nodeHitboxes = [];
+
+const NODE_COLORS = {
+    branched: "#e0ecff",
+    new_incumbent: "#d1f2d5",
+    integer: "#eaf8ec",
+    pruned_by_bound: "#f7e9bd",
+    infeasible: "#f3dada",
+    pending: "#f0f0f0",
+};
+
+function fmtNum(v) {
+    if (v === null || v === undefined || Number.isNaN(v)) return "—";
+    if (Math.abs(v - Math.round(v)) < 1e-7) return String(Math.round(v));
+    return Number(v).toFixed(3);
+}
+
+function stopPlay() {
+    if (timerId !== null) {
+        clearInterval(timerId);
+        timerId = null;
+    }
+    document.getElementById("btnPlay").innerHTML = "&#9654; Prehrať";
+}
+
+function togglePlay() {
+    if (!runData || !runData.visited_nodes) return;
+    if (timerId !== null) {
+        stopPlay();
+        return;
+    }
+    if (currentStep >= runData.visited_nodes) currentStep = 0;
+    document.getElementById("btnPlay").innerHTML = "&#10074;&#10074; Pauza";
+    const delay = Number(document.getElementById("speedSelect").value);
+    timerId = setInterval(() => {
+        if (currentStep < runData.visited_nodes) {
+            currentStep++;
+            renderAll();
+        } else {
+            stopPlay();
+        }
+    }, delay);
+}
+
+function setStep(s) {
+    if (!runData) return;
+    stopPlay();
+    currentStep = Math.max(0, Math.min(runData.visited_nodes || 0, s));
+    renderAll();
+}
+
+function loadPreset(key) {
+    stopPlay();
+    const src = PRESETS[key] || PRESETS.medium;
+    initialGrid = src.map(row => [...row]);
+    runData = null;
+    currentStep = 0;
+    renderBoard(initialGrid, false, null);
+    clearTreeCanvas();
+    document.getElementById("errorBox").style.display = "none";
+    document.getElementById("infoBox").style.display = "none";
+    document.getElementById("statTime").textContent = "Čas výpočtu: —";
+    document.getElementById("statNodes").textContent = "Preskúmané uzly: —";
+    document.getElementById("statPruned").textContent = "Orezané: —";
+    document.getElementById("statObj").textContent = "Účelová f.: —";
+    document.getElementById("stepCounter").textContent = "Krok: 0 / 0";
+    document.getElementById("detailsBox").textContent = "Zadanie pripravené. Kliknite na „Vyriešiť Sudoku“.";
+}
+
+function readGridFromUI() {
+    const grid = [];
+    for (let r = 0; r < 9; r++) {
+        const row = [];
+        for (let c = 0; c < 9; c++) {
+            const el = document.getElementById(`cell-${r}-${c}`);
+            const v = parseInt(el.value, 10);
+            row.push(Number.isNaN(v) ? 0 : v);
+        }
+        grid.push(row);
+    }
+    return grid;
+}
+
+function renderBoard(gridToShow, overlayMode, highlightCell) {
+    for (let r = 0; r < 9; r++) {
+        for (let c = 0; c < 9; c++) {
+            const input = document.getElementById(`cell-${r}-${c}`);
+            input.classList.remove("given-cell", "solved-cell", "branch-highlight");
+
+            const initVal = initialGrid[r] ? initialGrid[r][c] : 0;
+            const showVal = gridToShow && gridToShow[r] ? gridToShow[r][c] : 0;
+
+            if (!overlayMode) {
+                input.value = showVal ? String(showVal) : "";
+                if (showVal) input.classList.add("given-cell");
+            } else {
+                if (initVal) {
+                    input.value = String(initVal);
+                    input.classList.add("given-cell");
+                } else if (showVal) {
+                    input.value = String(showVal);
+                    input.classList.add("solved-cell");
+                } else {
+                    input.value = "";
+                }
+            }
+
+            if (highlightCell && highlightCell[0] === r && highlightCell[1] === c) {
+                input.classList.add("branch-highlight");
+            }
+        }
+    }
+}
+
+function clearTreeCanvas() {
+    const canvas = document.getElementById("sudokuTreeCanvas");
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.fillStyle = "#6b7280";
+    ctx.font = "13px sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText("Strom podproblémov sa zobrazí po spustení výpočtu.", canvas.width / 2, canvas.height / 2);
+}
+
+function renderAll() {
+    if (!runData) return;
+    const total = runData.visited_nodes || 0;
+    document.getElementById("stepSlider").value = currentStep;
+    document.getElementById("stepCounter").textContent = `Krok: ${currentStep} / ${total}`;
+
+    const current = (runData.nodes || []).find(n => n.visit_order === currentStep) || null;
+    const finished = currentStep === total;
+
+    if (!current) {
+        renderBoard(initialGrid, false, null);
+        document.getElementById("detailsBox").textContent = "Počiatočný stav: koreňová LP relaxácia čaká na spracovanie.";
+    } else {
+        const gridForStep = (finished && runData.solution) ? runData.solution : (current.partial_grid || initialGrid);
+        renderBoard(gridForStep, true, finished ? null : current.branch_cell);
+
+        let msg = `Uzol U${current.id} (${current.status_label})`;
+        if (current.branch_label) msg += ` | Podmienka: ${current.branch_label}`;
+        if (current.lp_bound !== null && current.lp_bound !== undefined) {
+            msg += ` | LP hodnota: ${fmtNum(current.lp_bound)}`;
+        }
+        if (current.branch_cell && current.branch_digit) {
+            msg += ` | Vetvenie: R${current.branch_cell[0] + 1}S${current.branch_cell[1] + 1} = ${current.branch_digit} (LP=${current.branch_val})`;
+        }
+        if (finished && runData.status === "optimal") {
+            msg += ` -> Hotovo!`;
+        }
+        document.getElementById("detailsBox").textContent = msg;
+    }
+
+    drawTree();
+}
+
+function drawTree() {
+    const canvas = document.getElementById("sudokuTreeCanvas");
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width, H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+    nodeHitboxes = [];
+
+    if (!runData || !runData.nodes || runData.nodes.length === 0) {
+        clearTreeCanvas();
+        return;
+    }
+
+    const byId = Object.fromEntries(runData.nodes.map(n => [n.id, n]));
+    const visible = runData.nodes.filter(n => {
+        if (n.parent === null) return true;
+        const p = byId[n.parent];
+        return p && p.visit_order !== null && p.visit_order <= currentStep && p.status === "branched";
+    });
+    const visibleSet = new Set(visible.map(n => n.id));
+
+    const padX = 46, padY = 34;
+    const spanX = Math.max(1, (runData.leaf_count || 1) - 1);
+    const spanY = Math.max(1, runData.max_depth || 1);
+
+    function toPx(lx, ly) {
+        const x = runData.leaf_count === 1 ? W / 2 : padX + (lx / spanX) * (W - 2 * padX);
+        const y = runData.max_depth === 0 ? H / 2 : padY + (ly / spanY) * (H - 2 * padY);
+        return [x, y];
+    }
+
+    ctx.strokeStyle = "#6b7280";
+    ctx.lineWidth = 1.1;
+    for (const n of visible) {
+        if (n.parent === null || !visibleSet.has(n.parent)) continue;
+        const p = byId[n.parent];
+        const [x0, y0] = toPx(p.layout_x, p.layout_y);
+        const [x1, y1] = toPx(n.layout_x, n.layout_y);
+        ctx.beginPath();
+        ctx.moveTo(x0, y0);
+        ctx.lineTo(x1, y1);
+        ctx.stroke();
+
+        const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+        ctx.font = "10px sans-serif";
+        const tw = ctx.measureText(n.branch_label).width + 6;
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(mx - tw / 2, my - 7, tw, 14);
+        ctx.fillStyle = "#111827";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(n.branch_label, mx, my);
+    }
+
+    for (const n of visible) {
+        const [x, y] = toPx(n.layout_x, n.layout_y);
+        const processed = n.visit_order !== null && n.visit_order <= currentStep;
+        const status = processed ? n.status : "pending";
+        const isCurrent = n.visit_order === currentStep;
+
+        const lines = [`U${n.id}`];
+        if (processed) {
+            lines.push(n.status_label);
+        } else {
+            lines.push("čaká");
+        }
+
+        const boxW = 82, boxH = lines.length * 13 + 6;
+        const rx = x - boxW / 2, ry = y - boxH / 2;
+
+        ctx.fillStyle = NODE_COLORS[status] || "#f0f0f0";
+        ctx.strokeStyle = isCurrent ? "#1b365d" : "#4b5563";
+        ctx.lineWidth = isCurrent ? 2.2 : 1;
+        ctx.fillRect(rx, ry, boxW, boxH);
+        ctx.strokeRect(rx, ry, boxW, boxH);
+
+        ctx.fillStyle = "#111827";
+        ctx.font = isCurrent ? "bold 10px sans-serif" : "10px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        lines.forEach((line, idx) => ctx.fillText(line, x, ry + 9 + idx * 13));
+
+        nodeHitboxes.push({ visit_order: n.visit_order, x: rx, y: ry, w: boxW, h: boxH });
+    }
+}
+
+async function solveSudoku() {
+    stopPlay();
+    const errBox = document.getElementById("errorBox");
+    const infoBox = document.getElementById("infoBox");
+    errBox.style.display = "none";
+    infoBox.style.display = "none";
+
+    initialGrid = readGridFromUI();
+    renderBoard(initialGrid, false, null);
+
+    const payload = {
+        grid: initialGrid,
+        method: document.getElementById("methodSelect").value,
+        objective_type: document.getElementById("objectiveSelect").value,
+        seed: document.getElementById("seedInput").value,
+        w_row: document.getElementById("wRow").value,
+        w_col: document.getElementById("wCol").value,
+        w_digit: document.getElementById("wDigit").value,
+        node_limit: document.getElementById("nodeLimitInput").value,
+    };
+
+    const btn = document.getElementById("btnSolve");
+    btn.disabled = true;
+    btn.textContent = "Počítam...";
+
+    try {
+        const resp = await fetch("{{ url_for('sudoku.api_solve') }}", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+        });
+        const json = await resp.json();
+
+        if (!json.ok) {
+            errBox.textContent = "Chyba: " + (json.error || "Neznáma chyba.");
+            errBox.style.display = "block";
+            return;
+        }
+
+        const data = json.data;
+        const sec = Number(data.elapsed_time || 0);
+        const ms = (sec * 1000).toFixed(2);
+        document.getElementById("statTime").textContent = `Čas výpočtu: ${sec.toFixed(4)} s (${ms} ms)`;
+
+        if (data.status === "not_implemented") {
+            infoBox.textContent = data.message;
+            infoBox.style.display = "block";
+            document.getElementById("statNodes").textContent = "Preskúmané uzly: —";
+            document.getElementById("statPruned").textContent = "Orezané: —";
+            document.getElementById("statObj").textContent = "Účelová f.: —";
+            return;
+        }
+
+        if (data.status === "invalid_input" || data.status === "infeasible" || data.status === "node_limit") {
+            errBox.textContent = data.message;
+            errBox.style.display = "block";
+        }
+
+        runData = data;
+        document.getElementById("statNodes").textContent = `Preskúmané uzly: ${data.visited_nodes ?? 0}`;
+        document.getElementById("statPruned").textContent = `Orezané: ${data.pruned_nodes ?? 0}`;
+        document.getElementById("statObj").textContent = `Účelová f.: ${fmtNum(data.objective_value)}`;
+
+        const slider = document.getElementById("stepSlider");
+        slider.max = Math.max(1, data.visited_nodes || 1);
+        currentStep = data.visited_nodes || 0;
+        slider.value = currentStep;
+        renderAll();
+    } catch (err) {
+        errBox.textContent = "Chyba pri komunikácii so serverom: " + err;
+        errBox.style.display = "block";
+    } finally {
+        btn.disabled = false;
+        btn.textContent = "Vyriešiť Sudoku";
+    }
+}
+
+document.getElementById("objectiveSelect").addEventListener("change", e => {
+    document.getElementById("seedBox").style.display = e.target.value === "random" ? "block" : "none";
+    document.getElementById("customWeightsBox").style.display = e.target.value === "custom" ? "block" : "none";
+});
+
+document.getElementById("presetSelect").addEventListener("change", e => loadPreset(e.target.value));
+document.getElementById("btnReset").addEventListener("click", () => loadPreset(document.getElementById("presetSelect").value));
+document.getElementById("btnSolve").addEventListener("click", solveSudoku);
+
+document.getElementById("btnFirst").addEventListener("click", () => setStep(0));
+document.getElementById("btnPrev").addEventListener("click", () => setStep(currentStep - 1));
+document.getElementById("btnPlay").addEventListener("click", togglePlay);
+document.getElementById("btnNext").addEventListener("click", () => setStep(currentStep + 1));
+document.getElementById("btnLast").addEventListener("click", () => setStep(runData ? runData.visited_nodes : 0));
+document.getElementById("stepSlider").addEventListener("input", e => setStep(Number(e.target.value)));
+
+document.getElementById("sudokuTreeCanvas").addEventListener("click", e => {
+    const rect = e.target.getBoundingClientRect();
+    const sx = (e.clientX - rect.left) * (e.target.width / rect.width);
+    const sy = (e.clientY - rect.top) * (e.target.height / rect.height);
+    for (const box of nodeHitboxes) {
+        if (sx >= box.x && sx <= box.x + box.w && sy >= box.y && sy <= box.y + box.h && box.visit_order !== null) {
+            setStep(box.visit_order);
+            break;
+        }
+    }
+});
+
+document.querySelectorAll("#sudokuTable input").forEach(inp => {
+    inp.addEventListener("input", () => {
+        inp.value = inp.value.replace(/[^1-9]/g, "");
+        inp.classList.remove("solved-cell");
+        if (inp.value) inp.classList.add("given-cell");
+        else inp.classList.remove("given-cell");
+    });
+});
+
+loadPreset("medium");
+</script>
+{% endblock %}

@@ -1,0 +1,34 @@
+{% extends "base.html" %}
+{% block title %}Exaktné metódy diskrétnej optimalizácie — Bakalárska práca{% endblock %}
+
+{% block content %}
+<h1>Exaktné metódy diskrétnej optimalizácie</h1>
+<div class="intro-text">
+    <p>
+        Táto stránka vznikla ako sprievodná webová aplikácia k bakalárskej práci na Fakulte matematiky, fyziky a informatiky Univerzity Komenského v Bratislave.
+        Slúži na interaktívnu ukážku a grafickú vizualizáciu exaktných optimalizačných algoritmov na vybraných úlohách celočíselného a kombinatorického programovania. Kompletný zdrojový kód projektu a implementácie jednotlivých algoritmov sú dostupné na
+        <a href="https://github.com/KristofCseh/exaktne.metody" target="_blank" rel="noopener">GitHube</a>.
+    </p>
+</div>
+
+<table class="modules">
+    <thead>
+        <tr>
+            <th style="width: 30%;">Metóda / úloha</th>
+            <th>Popis</th>
+            <th style="width: 14%;">Link</th>
+        </tr>
+    </thead>
+    <tbody>
+        {% for m in modules %}
+        <tr>
+            <td><strong>{{ m.title }}</strong></td>
+            <td>{{ m.desc }}</td>
+            <td>
+                <a href="{{ url_for(m.endpoint) }}" class="link-btn">Otvoriť</a>
+            </td>
+        </tr>
+        {% endfor %}
+    </tbody>
+</table>
+{% endblock %}

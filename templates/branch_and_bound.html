@@ -1,0 +1,403 @@
+{% extends "base.html" %}
+{% block title %}Branch & Bound — Exaktné metódy diskrétnej optimalizácie{% endblock %}
+
+{% block content %}
+<h1>Metóda vetiev a hraníc (Branch &amp; Bound)</h1>
+<p class="subtitle">
+    Úloha v tvare max/min <em>c<sup>T</sup>x</em> za podmienok <em>Ax &le; b</em>, <em>x &ge; 0</em>, <em>x &isin; &#8484;<sup>n</sup></em>.
+    Kliknutím na uzol v strome prejdete priamo na príslušný krok výpočtu.
+</p>
+
+<div id="errorBox" class="error-msg"></div>
+
+<div class="bnb-grid">
+    <div class="panel">
+        <form id="bnbForm">
+            <label for="c">Cieľová funkcia c</label>
+            <input type="text" id="c" name="c" value="{{ example.c }}">
+            <div class="hint">Napr. 5, 4</div>
+
+            <label for="A_ub">Matica obmedzení A (A&middot;x &le; b)</label>
+            <textarea id="A_ub" name="A_ub" rows="4">{{ example.A_ub }}</textarea>
+            <div class="hint">Jeden riadok = jedno obmedzenie</div>
+
+            <label for="b_ub">Pravé strany b</label>
+            <input type="text" id="b_ub" name="b_ub" value="{{ example.b_ub }}">
+
+            <label for="maximize">Smer optimalizácie</label>
+            <select id="maximize" name="maximize">
+                <option value="Maximalizácia" selected>Maximalizácia</option>
+                <option value="Minimalizácia">Minimalizácia</option>
+            </select>
+
+            <label for="node_limit">Limit spracovaných uzlov</label>
+            <input type="number" id="node_limit" name="node_limit" value="{{ example.node_limit }}" min="1">
+
+            <div style="margin-top: 14px; display: flex; flex-direction: column; gap: 7px;">
+                <button type="submit" class="primary">Vyriešiť úlohu</button>
+                <button type="button" id="btnRestore">Obnoviť ukážku</button>
+            </div>
+        </form>
+    </div>
+
+    <div class="panel">
+        <div class="stats mono">
+            <span id="statStep">Krok: 0 / 0</span>
+            <span id="statLp">LP optimum: —</span>
+            <span id="statBest">Najlepšie celočíselné: —</span>
+        </div>
+        <div id="detailsBox" class="step-note mono">Načítavam...</div>
+
+        <div class="canvases">
+            <div class="canvas-wrap">
+                <div class="canvas-title mono">Strom podproblémov</div>
+                <canvas id="treeCanvas" width="580" height="390"></canvas>
+            </div>
+            <div class="canvas-wrap">
+                <div class="canvas-title mono">2D geometria (pre 2 premenné)</div>
+                <canvas id="geoCanvas" width="500" height="390"></canvas>
+            </div>
+        </div>
+
+        <div class="toolbar">
+            <button type="button" id="btnFirst">|&#9664;</button>
+            <button type="button" id="btnPrev">&#9664;</button>
+            <button type="button" class="primary" id="btnPlay">&#9654; Spustiť</button>
+            <button type="button" id="btnNext">&#9654;</button>
+            <button type="button" id="btnLast">&#9654;|</button>
+
+            <input type="range" id="stepSlider" min="0" max="1" value="0" style="flex:1; min-width: 130px;">
+
+            <span class="mono" style="font-size:0.85rem;">Tempo:</span>
+            <select id="speedSelect" style="width:auto; padding:5px 8px;">
+                <option value="1400">0.5&times;</option>
+                <option value="850" selected>1.0&times;</option>
+                <option value="450">2.0&times;</option>
+            </select>
+        </div>
+    </div>
+</div>
+
+<script>
+const DEFAULT_EXAMPLE = {{ example | tojson }};
+let runData = null;
+let currentStep = 0;
+let timerId = null;
+let nodeHitboxes = [];
+
+const STATUS_COLORS = {
+    branched: "#e0ecff",
+    new_incumbent: "#d1f2d5",
+    integer: "#eaf8ec",
+    pruned_by_bound: "#f7e9bd",
+    infeasible: "#f3dada",
+    pending: "#f0f0f0",
+    lp_unbounded: "#f3dada",
+    solver_error: "#f3dada",
+};
+
+function fmtNum(v) {
+    if (v === null || v === undefined || Number.isNaN(v)) return "—";
+    if (Math.abs(v - Math.round(v)) < 1e-9) return String(Math.round(v));
+    return Number(v).toFixed(3);
+}
+
+function stopPlay() {
+    if (timerId !== null) {
+        clearInterval(timerId);
+        timerId = null;
+    }
+    document.getElementById("btnPlay").innerHTML = "&#9654; Spustiť";
+}
+
+function togglePlay() {
+    if (!runData) return;
+    if (timerId !== null) {
+        stopPlay();
+        return;
+    }
+    if (currentStep >= runData.visited_nodes) currentStep = 0;
+    document.getElementById("btnPlay").innerHTML = "&#10074;&#10074; Pauza";
+    const delay = Number(document.getElementById("speedSelect").value);
+    timerId = setInterval(() => {
+        if (currentStep < runData.visited_nodes) {
+            currentStep++;
+            renderAll();
+        } else {
+            stopPlay();
+        }
+    }, delay);
+}
+
+function setStep(s) {
+    if (!runData) return;
+    stopPlay();
+    currentStep = Math.max(0, Math.min(runData.visited_nodes, s));
+    renderAll();
+}
+
+function getStepState() {
+    const current = runData.nodes.find(n => n.visit_order === currentStep) || null;
+    const prior = runData.nodes
+        .filter(n => n.visit_order !== null && n.visit_order <= currentStep)
+        .sort((a, b) => a.visit_order - b.visit_order);
+    const best = prior.length ? prior[prior.length - 1].incumbent_after : null;
+    return { current, best, finished: currentStep === runData.visited_nodes };
+}
+
+function renderAll() {
+    if (!runData) return;
+    const { current, best, finished } = getStepState();
+
+    document.getElementById("statStep").textContent = `Krok: ${currentStep} / ${runData.visited_nodes}`;
+    document.getElementById("statLp").textContent = `LP optimum: ${fmtNum(current ? current.lp_bound : null)}`;
+    document.getElementById("statBest").textContent = `Najlepšie celočíselné: ${fmtNum(best)}`;
+    document.getElementById("stepSlider").value = currentStep;
+
+    let details = "";
+    if (!current) {
+        details = "Pred prvým krokom: koreňová úloha čaká na spracovanie.";
+    } else {
+        details = `Uzol ${current.id} (${current.status_label}). `;
+        if (current.lp_solution) details += `LP x = (${current.lp_solution.map(fmtNum).join(", ")}). `;
+        if (current.branch_label) details += `Podmienka: ${current.branch_label}. `;
+    }
+    if (finished) {
+        if (runData.status === "optimal" && runData.x) {
+            details += `Optimum: ${fmtNum(runData.objective)}, x = (${runData.x.map(fmtNum).join(", ")}).`;
+        } else {
+            details += `Stav: ${runData.status}.`;
+        }
+    }
+    document.getElementById("detailsBox").textContent = details;
+
+    drawTree();
+    drawGeometry();
+}
+
+function drawTree() {
+    const canvas = document.getElementById("treeCanvas");
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width, H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+    nodeHitboxes = [];
+
+    const byId = Object.fromEntries(runData.nodes.map(n => [n.id, n]));
+    const visible = runData.nodes.filter(n => {
+        if (n.parent === null) return true;
+        const p = byId[n.parent];
+        return p && p.visit_order !== null && p.visit_order <= currentStep && p.status === "branched";
+    });
+    const visibleSet = new Set(visible.map(n => n.id));
+
+    const padX = 48, padY = 40;
+    const spanX = Math.max(1, runData.leaf_count - 1);
+    const spanY = Math.max(1, runData.max_depth);
+
+    function toPx(lx, ly) {
+        const x = runData.leaf_count === 1 ? W / 2 : padX + (lx / spanX) * (W - 2 * padX);
+        const y = runData.max_depth === 0 ? H / 2 : padY + (ly / spanY) * (H - 2 * padY);
+        return [x, y];
+    }
+
+    ctx.strokeStyle = "#6b7280";
+    ctx.lineWidth = 1.2;
+    for (const n of visible) {
+        if (n.parent === null || !visibleSet.has(n.parent)) continue;
+        const p = byId[n.parent];
+        const [x0, y0] = toPx(p.layout_x, p.layout_y);
+        const [x1, y1] = toPx(n.layout_x, n.layout_y);
+        ctx.beginPath(); ctx.moveTo(x0, y0); ctx.lineTo(x1, y1); ctx.stroke();
+
+        const mx = (x0 + x1) / 2, my = (y0 + y1) / 2;
+        ctx.font = "11px sans-serif";
+        const tw = ctx.measureText(n.branch_label).width + 6;
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(mx - tw / 2, my - 8, tw, 16);
+        ctx.fillStyle = "#111827";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(n.branch_label, mx, my);
+    }
+
+    for (const n of visible) {
+        const [x, y] = toPx(n.layout_x, n.layout_y);
+        const processed = n.visit_order !== null && n.visit_order <= currentStep;
+        const status = processed ? n.status : "pending";
+        const isCurrent = n.visit_order === currentStep;
+
+        const lines = [`U${n.id}`];
+        if (processed) {
+            lines.push(`LP: ${fmtNum(n.lp_bound)}`);
+            lines.push(n.status_label);
+        } else {
+            lines.push("čaká");
+        }
+
+        const boxW = 90, boxH = lines.length * 14 + 8;
+        const rx = x - boxW / 2, ry = y - boxH / 2;
+
+        ctx.fillStyle = STATUS_COLORS[status] || "#f0f0f0";
+        ctx.strokeStyle = isCurrent ? "#1b365d" : "#4b5563";
+        ctx.lineWidth = isCurrent ? 2.4 : 1;
+        ctx.fillRect(rx, ry, boxW, boxH);
+        ctx.strokeRect(rx, ry, boxW, boxH);
+
+        ctx.fillStyle = "#111827";
+        ctx.font = isCurrent ? "bold 11px sans-serif" : "11px sans-serif";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        lines.forEach((line, idx) => ctx.fillText(line, x, ry + 10 + idx * 14));
+
+        nodeHitboxes.push({ visit_order: n.visit_order, x: rx, y: ry, w: boxW, h: boxH });
+    }
+}
+
+function drawGeometry() {
+    const canvas = document.getElementById("geoCanvas");
+    const ctx = canvas.getContext("2d");
+    const W = canvas.width, H = canvas.height;
+    ctx.clearRect(0, 0, W, H);
+
+    if (!runData.is_2d || !runData.geometry_2d) {
+        ctx.fillStyle = "#4b5563";
+        ctx.font = "13px sans-serif";
+        ctx.textAlign = "center";
+        ctx.fillText("2D geometria je dostupná iba pre úlohy s 2 premennými.", W / 2, H / 2);
+        return;
+    }
+
+    const [x0, x1, y0, y1] = runData.geometry_2d.limits;
+    const pad = 32;
+    const toPx = (gx, gy) => [
+        pad + ((gx - x0) / (x1 - x0)) * (W - 2 * pad),
+        H - pad - ((gy - y0) / (y1 - y0)) * (H - 2 * pad),
+    ];
+
+    ctx.strokeStyle = "#e5e7eb";
+    ctx.lineWidth = 1;
+    for (let gx = Math.ceil(x0); gx <= Math.floor(x1); gx++) {
+        const [px] = toPx(gx, 0);
+        ctx.beginPath(); ctx.moveTo(px, pad); ctx.lineTo(px, H - pad); ctx.stroke();
+    }
+    for (let gy = Math.ceil(y0); gy <= Math.floor(y1); gy++) {
+        const [, py] = toPx(0, gy);
+        ctx.beginPath(); ctx.moveTo(pad, py); ctx.lineTo(W - pad, py); ctx.stroke();
+    }
+
+    ctx.strokeStyle = "#6b7280";
+    ctx.lineWidth = 1.2;
+    if (x0 <= 0 && x1 >= 0) {
+        const [px] = toPx(0, 0);
+        ctx.beginPath(); ctx.moveTo(px, pad); ctx.lineTo(px, H - pad); ctx.stroke();
+    }
+    if (y0 <= 0 && y1 >= 0) {
+        const [, py] = toPx(0, 0);
+        ctx.beginPath(); ctx.moveTo(pad, py); ctx.lineTo(W - pad, py); ctx.stroke();
+    }
+
+    function drawPoly(poly, fill, stroke) {
+        if (!poly || poly.length < 3) return;
+        ctx.beginPath();
+        poly.forEach(([gx, gy], i) => {
+            const [px, py] = toPx(gx, gy);
+            i === 0 ? ctx.moveTo(px, py) : ctx.lineTo(px, py);
+        });
+        ctx.closePath();
+        ctx.fillStyle = fill; ctx.fill();
+        ctx.strokeStyle = stroke; ctx.lineWidth = 1.4; ctx.stroke();
+    }
+
+    drawPoly(runData.geometry_2d.root_polygon, "rgba(147, 197, 253, 0.4)", "#2563eb");
+
+    const { current } = getStepState();
+    const activeNode = current || runData.nodes[0];
+    if (activeNode && activeNode.id !== 0) {
+        drawPoly(activeNode.polygon_2d, "rgba(252, 165, 165, 0.55)", "#dc2626");
+    }
+
+    for (let gx = Math.ceil(x0); gx <= Math.floor(x1); gx++) {
+        for (let gy = Math.ceil(y0); gy <= Math.floor(y1); gy++) {
+            const [px, py] = toPx(gx, gy);
+            ctx.beginPath(); ctx.arc(px, py, 2.8, 0, Math.PI * 2);
+            ctx.fillStyle = "#1d4ed8"; ctx.fill();
+        }
+    }
+
+    if (currentStep > 0 && activeNode && activeNode.lp_solution) {
+        const [px, py] = toPx(activeNode.lp_solution[0], activeNode.lp_solution[1]);
+        ctx.beginPath(); ctx.arc(px, py, 5.5, 0, Math.PI * 2);
+        ctx.fillStyle = "#15803d"; ctx.fill();
+        ctx.fillStyle = "#14532d"; ctx.font = "bold 11px sans-serif"; ctx.textAlign = "left";
+        ctx.fillText("LP x*", px + 7, py - 5);
+    }
+
+    const incumbents = runData.nodes.filter(
+        n => n.status === "new_incumbent" && n.visit_order !== null && n.visit_order <= currentStep && n.lp_solution
+    );
+    if (incumbents.length > 0) {
+        const bestNode = incumbents[incumbents.length - 1];
+        const [px, py] = toPx(bestNode.lp_solution[0], bestNode.lp_solution[1]);
+        ctx.fillStyle = "#6d28d9";
+        ctx.beginPath();
+        ctx.moveTo(px, py - 6); ctx.lineTo(px + 6, py); ctx.lineTo(px, py + 6); ctx.lineTo(px - 6, py);
+        ctx.closePath(); ctx.fill();
+        ctx.font = "bold 11px sans-serif"; ctx.textAlign = "left";
+        ctx.fillText("Najlepšie celé", px + 8, py + 11);
+    }
+}
+
+async function solveForm() {
+    stopPlay();
+    const errBox = document.getElementById("errorBox");
+    errBox.style.display = "none";
+
+    const payload = Object.fromEntries(new FormData(document.getElementById("bnbForm")).entries());
+    const resp = await fetch("{{ url_for('bnb.api_solve') }}", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+    });
+    const json = await resp.json();
+    if (!json.ok) {
+        errBox.textContent = "Chyba: " + json.error;
+        errBox.style.display = "block";
+        return;
+    }
+    runData = json.data;
+    currentStep = 0;
+    const slider = document.getElementById("stepSlider");
+    slider.max = Math.max(1, runData.visited_nodes);
+    slider.value = 0;
+    renderAll();
+}
+
+document.getElementById("bnbForm").addEventListener("submit", e => { e.preventDefault(); solveForm(); });
+document.getElementById("btnRestore").addEventListener("click", () => {
+    for (const [k, v] of Object.entries(DEFAULT_EXAMPLE)) {
+        const el = document.getElementById(k);
+        if (el) el.value = v;
+    }
+    solveForm();
+});
+document.getElementById("btnFirst").addEventListener("click", () => setStep(0));
+document.getElementById("btnPrev").addEventListener("click", () => setStep(currentStep - 1));
+document.getElementById("btnPlay").addEventListener("click", togglePlay);
+document.getElementById("btnNext").addEventListener("click", () => setStep(currentStep + 1));
+document.getElementById("btnLast").addEventListener("click", () => setStep(runData ? runData.visited_nodes : 0));
+document.getElementById("stepSlider").addEventListener("input", e => setStep(Number(e.target.value)));
+document.getElementById("treeCanvas").addEventListener("click", e => {
+    const rect = e.target.getBoundingClientRect();
+    const sx = (e.clientX - rect.left) * (e.target.width / rect.width);
+    const sy = (e.clientY - rect.top) * (e.target.height / rect.height);
+    for (const box of nodeHitboxes) {
+        if (sx >= box.x && sx <= box.x + box.w && sy >= box.y && sy <= box.y + box.h && box.visit_order !== null) {
+            setStep(box.visit_order);
+            break;
+        }
+    }
+});
+
+solveForm();
+</script>
+{% endblock %}
